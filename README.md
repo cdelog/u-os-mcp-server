@@ -49,8 +49,8 @@
     <li>
       <a href="#usage">Usage</a>
       <ul>
+        <li><a href="#connecting-devices">Connecting devices</a></li>
         <li><a href="#environment-variables">Environment variables</a></li>
-        <li><a href="#several-devices">Several devices</a></li>
         <li><a href="#administration-api-tools">Administration API tools</a></li>
         <li><a href="#variable-data-hub-tools">Variable Data Hub tools</a></li>
         <li><a href="#support-center-tools">Support Center tools</a></li>
@@ -84,7 +84,7 @@ An MCP server for Weidmüller u-OS controllers. It gives an AI assistant five ca
 4. **Documentation and nuance**: a documentation index plus the rules and traps an agent gets wrong, attached to the tool results they apply to
 5. **Support Center and downloads**: search firmware, apps, CODESYS and release notes, list the App Hub catalogue, and download files to the PC, with release-note PDFs converted to text
 
-30 tools in total. OAuth2 tokens are cached and refreshed automatically. TLS verification is off for devices, because u-OS uses self-signed certificates on the LAN, and on for the Support Center tools.
+32 tools in total. You give the agent each device's address and login in the chat, and the server keeps them in memory for the session, so swapping between devices needs no config edit or restart. OAuth2 tokens are cached and refreshed automatically. TLS verification is off for devices, because u-OS uses self-signed certificates on the LAN, and on for the Support Center tools.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -104,9 +104,9 @@ An MCP server for Weidmüller u-OS controllers. It gives an AI assistant five ca
 
 ### Prerequisites
 
-* A u-OS device reachable over HTTPS from the PC that runs the server.
-* An OAuth2 client on the device, for the REST tools. In the u-OS web UI, go to Settings, then OAuth2, and create a client with the `client_credentials` grant type. Grant all `u-os-adm.*` and `hub.*` scopes.
-* For `ssh_exec`: SSH enabled on the device (u-OS Administration, Security, SSH toggle) and the device's SSH login.
+* A u-OS device reachable over HTTPS from the PC that runs the server, and its login (user and password).
+* For the REST tools, an OAuth2 client on the device. The agent can make one from the login with `create_api_client`, which needs SSH enabled on the device and u-OS 2.12 or later. Otherwise create one in the u-OS web UI: go to Settings, then OAuth2, and create a client with the `client_credentials` grant type. Grant all `u-os-adm.*` and `hub.*` scopes.
+* For `ssh_exec`: SSH enabled on the device (u-OS Administration, Security, SSH toggle).
 * Windows, for the standalone bundle. To run from source on any OS, [uv](https://docs.astral.sh/uv/getting-started/installation/).
 
 The Support Center tools need none of the above. They only need Internet access.
@@ -136,20 +136,13 @@ The Support Center tools need none of the above. They only need Internet access.
    {
      "mcpServers": {
        "u-os": {
-         "command": "C:\\Tools\\uos-mcp-server\\uos-mcp-server.exe",
-         "env": {
-           "UOS_BASE_URL": "https://192.168.10.202",
-           "UOS_CLIENT_ID": "<your-client-id>",
-           "UOS_CLIENT_SECRET": "<your-client-secret>",
-           "UOS_SSH_USER": "admin",
-           "UOS_SSH_PASSWORD": "<device-password>"
-         }
+         "command": "C:\\Tools\\uos-mcp-server\\uos-mcp-server.exe"
        }
      }
    }
    ```
 
-   One path, no `args`. No Python install, no uv, no pip. The bundled runtime has everything.
+   One path, no `args`, no `env`. No Python install, no uv, no pip. The bundled runtime has everything. Device addresses and logins come from the chat, see [Connecting devices](#connecting-devices).
 
 If a client rejects the executable for any reason, invoke the interpreter directly instead:
 
@@ -179,55 +172,55 @@ Requires [uv](https://docs.astral.sh/uv/getting-started/installation/). Replace 
 
 ## Usage
 
-Start with `device_summary`. It gives the model the nameplate, system info, network, security, update settings and Data Hub providers in one call.
+Tell the agent which device to use and how to log in, then start with `device_summary`. It gives the model the nameplate, system info, network, security, update settings and Data Hub providers in one call.
+
+### Connecting devices
+
+The server holds no device settings. Give the agent the address and login in plain words:
+
+> Connect to the M4000 at 192.168.1.101, user admin, password `...`, and make it an API client.
+
+The agent calls `connect_device` with the address and login, then `create_api_client` for the REST tools.
+
+| Tool | Description |
+|------|-------------|
+| `connect_device` | Connect a device for this session: its address, the u-OS login, and an OAuth2 client if you already have one |
+| `create_api_client` | Make an OAuth2 client for the REST tools from the device login, over SSH |
+| `list_devices` | The connected devices and which logins each has. It never returns credentials |
+
+- The server reads no device settings from the MCP config and writes none to disk. Logins stay in its memory until the MCP client stops it, so a new session connects again.
+- No tool returns a password or secret. They do appear in the `connect_device` call itself, which your MCP client may log, so treat the chat history the way you treated the old config file.
+- Every device tool takes a `device` argument: the name given to `connect_device`, by default the device's address. With more than one device connected it is required, so a `system_reboot` or `factory_reset` never lands on a device by default.
+- To swap devices, connect again. Connecting at an address or under a name already in use replaces that device and drops its cached token and firmware details. If a device is swapped without telling the agent, the next REST call says the device at that address refused the client, and the agent connects again.
+- Calls to different devices can run in parallel. Each device keeps its own token, and nuance is filtered against that device's own model and firmware.
+
+#### Making the API client
+
+`create_api_client` saves you making the OAuth2 client in the web UI. It logs in over SSH with the device login, runs `sudo` with the same password, and writes a machine client to the IAM drop-in folder `/var/lib/u-os-iam/oauth-clients`, in the format Weidmüller's own [deploy script](https://github.com/weidmueller/u-os-hub-client-rs/blob/main/examples/scripts/build_and_deploy_hub_examples_on_device.sh) uses. The secret is generated on the device, and the IAM stores only its hash.
+
+- It needs SSH enabled on the device (u-OS Administration, Security), a user with admin rights, and u-OS 2.12 or later.
+- The client is named `uos_mcp_<this PC's name>` and gets the `u-os-adm.*` and `hub.variables.*` scopes the REST tools ask for. Running it again gives the same client a new secret, so clients don't pile up on the device, and two PCs sharing a device keep separate clients.
+- The secret stays in the server and is not returned. To use a client in another tool as well, create it in the web UI.
+
+Without SSH, create the client in the web UI as described under [Prerequisites](#prerequisites) and give the agent its ID and secret along with the address.
+
+The documented REST route for clients, `POST /u-os-iam/api/v1/auth/clients`, can't make the first one: it needs a token with `u-os-iam.write`, and the only documented way to get a token is a client you already have.
+
+#### Why the login goes through a tool
+
+A config file suits one fixed device. When devices swap on one address all day, the user knows which device is in front of them and the config doesn't. A tool call works in every MCP client.
+
+The MCP specification forbids asking for passwords with a form [elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation). Its URL mode, added in the 2025-11-25 revision, has the user type a secret into a page the server serves, so it never passes through the model. That is the better route for secrets once your clients support it. Until then, `connect_device` takes secrets in and no tool hands them back.
 
 ### Environment variables
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `UOS_BASE_URL` | Yes, for one device | Device URL, e.g. `https://192.168.10.202` |
-| `UOS_CLIENT_ID` | For the REST tools | OAuth2 client ID |
-| `UOS_CLIENT_SECRET` | For the REST tools | OAuth2 client secret |
-| `UOS_SSH_USER` | No | SSH username (default: `admin`) |
-| `UOS_SSH_PASSWORD` | For `ssh_exec` | SSH password |
-| `UOS_SSH_KEY_PATH` | No | Path to SSH private key (alternative to password) |
-| `UOS_DEVICES_FILE` | No | JSON file with several devices. When set, the six variables above are ignored. See [Several devices](#several-devices) |
 | `UOS_DOCS_URL` | No | Documentation base URL (default: the u-OS beta wiki) |
 | `UOS_NUANCE_FILE` | No | JSON file overriding or extending the shipped nuance set |
 | `UOS_DOWNLOAD_DIR` | No | Where `support_download` saves files (default: `Downloads\u-os` in your user folder) |
 
-A device needs a URL and at least one login: the API client for the REST tools, or the SSH login for `ssh_exec`. A tool whose login is missing returns an error that names the device and the missing setting.
-
-### Several devices
-
-To manage several devices from one server, put them in a JSON file and point `UOS_DEVICES_FILE` at it. Each key is the device name the agent uses:
-
-```json
-{
-  "wea": {
-    "url": "https://192.168.1.1",
-    "client_id": "<client-id>",
-    "client_secret": "<client-secret>",
-    "ssh_user": "admin",
-    "ssh_password": "<device-password>"
-  },
-  "m4000": {
-    "url": "https://192.168.1.101",
-    "client_id": "<client-id>",
-    "client_secret": "<client-secret>",
-    "ssh_password": "<device-password>"
-  }
-}
-```
-
-Fields per device are `url`, `client_id`, `client_secret`, `ssh_user` (default `admin`), `ssh_password` and `ssh_key_path`, with the same meaning as the variables above.
-
-- Every device tool takes a `device` argument. With more than one device configured it is required, so a `system_reboot` or `factory_reset` never lands on a device by default.
-- `list_devices` returns each device's name and URL and which logins it has. It never returns credentials.
-- Calls to different devices can run in parallel. Each device keeps its own token, and nuance is filtered against that device's own model and firmware.
-- The server checks the file at startup and refuses to start on a mistake, naming the device and the field: a missing `url`, half an API client, no login at all, or an unknown field.
-- Keep the file outside this repository. It holds credentials.
-- The file is read once at startup. Restart the server after editing it.
+Upgrading from 1.x: delete `UOS_BASE_URL`, `UOS_CLIENT_ID`, `UOS_CLIENT_SECRET`, `UOS_SSH_USER`, `UOS_SSH_PASSWORD`, `UOS_SSH_KEY_PATH` and `UOS_DEVICES_FILE` from your MCP config, and the devices file if you had one. The server ignores them, and while they are set its "no device connected" error tells the agent so.
 
 ### Administration API tools
 
@@ -252,7 +245,6 @@ Fields per device are `url`, `client_id`, `client_secret`, `ssh_user` (default `
 | `get_operation` | Poll long-running operation status |
 | `system_reboot` | Reboot the device (takes ~2 minutes) |
 | `factory_reset` | Erase all user data. Destructive. |
-| `list_devices` | The configured devices and which logins each has |
 
 ### Variable Data Hub tools
 
@@ -295,7 +287,7 @@ The `ssh_exec` tool runs commands directly on the device's Linux shell. No separ
 #### Prerequisites
 
 1. SSH must be enabled on the device (u-OS Administration, Security, SSH toggle).
-2. The device needs an SSH login: `UOS_SSH_PASSWORD` in the MCP config env, or `ssh_password` in its entry in the devices file.
+2. The agent needs the device login, passed to `connect_device`.
 
 #### What you can do
 
@@ -363,7 +355,7 @@ To patch without touching the bundle, point `UOS_NUANCE_FILE` at a JSON file. En
 
 ### Notes
 
-- Credentials live in the MCP config env vars or the devices file, never in source.
+- Credentials reach the server only through `connect_device` and stay in its memory. They are never in source, config or on disk.
 - `set_network_config` (PUT) is field-order sensitive. Prefer `update_network_config` (PATCH) for partial changes.
 - `device_summary` runs six API calls in parallel to give the model a full picture in one shot.
 
@@ -375,8 +367,10 @@ To patch without touching the bundle, point `UOS_NUANCE_FILE` at a JSON file. En
 
 - [x] Administration API, Data Hub and SSH tools
 - [x] Several devices from one server
+- [x] Device logins from the agent, with the API client made from the login
 - [x] Nuance attached to the tool results it applies to
 - [x] Support Center search and downloads, with release-note PDFs as text
+- [ ] URL-mode elicitation for passwords, so they never pass through the model
 - [ ] Cache the App Hub catalogue between calls
 - [ ] Read an app's manifest from its `.swu` without downloading it
 - [ ] Background downloads, for clients that time out on large firmware files

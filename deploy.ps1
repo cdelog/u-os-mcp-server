@@ -155,8 +155,8 @@ if (-not ($check -cmatch '^OK$')) {
 Write-Host "      Imports verified with the bundled interpreter."
 
 # The shim is what clients actually launch, so prove it works from the deployed
-# path rather than trusting that it was fine at build time. Dummy credentials on
-# an unroutable address: no device is contacted.
+# path rather than trusting that it was fine at build time. The server starts
+# with no device connected, so none is contacted.
 $shim = Join-Path $Target "uos-mcp-server.exe"
 if (Test-Path $shim) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -165,9 +165,6 @@ if (Test-Path $shim) {
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    $psi.EnvironmentVariables["UOS_BASE_URL"] = "https://127.0.0.1:9"
-    $psi.EnvironmentVariables["UOS_CLIENT_ID"] = "deploy-verify"
-    $psi.EnvironmentVariables["UOS_CLIENT_SECRET"] = "deploy-verify"
 
     $proc = [System.Diagnostics.Process]::Start($psi)
     $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"deploy-verify","version":"1.0"}}}')

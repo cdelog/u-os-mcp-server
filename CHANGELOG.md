@@ -7,6 +7,40 @@ v1.7.0 is the first public release. From here on this is a community project, no
 affiliated with or supported by Weidmüller. The entries before it describe how the
 tool got to this point.
 
+## Unreleased (v2.0.0)
+
+### Changed
+
+- **Device logins come from the agent, not the MCP config.** The new
+  `connect_device` tool takes a device's address, the u-OS username and password,
+  and an OAuth2 client if there is one. The server keeps them in memory for the
+  session and writes nothing to disk. Engineers swap devices on one address all day,
+  and a config read once at startup could not follow that.
+- **Breaking:** `UOS_BASE_URL`, `UOS_CLIENT_ID`, `UOS_CLIENT_SECRET`, `UOS_SSH_USER`,
+  `UOS_SSH_PASSWORD`, `UOS_SSH_KEY_PATH` and `UOS_DEVICES_FILE` are no longer read.
+  While any of them is set, the "no device connected" error names them, so the agent
+  can ask the user to remove them.
+- Connecting at an address or under a name already in use replaces that device and
+  drops its cached token and firmware details, so nuance never describes the device
+  that was unplugged.
+- A REST call that gets 401 drops the cached token and asks for a new one, once. A
+  token from a swapped-out device used to come back as a bare 401, and a refused
+  client as "Error executing tool". Both now say which device refused and what to do.
+- `list_devices` reports `login` instead of `ssh_login`, since the same login now also
+  makes API clients.
+- The server sends MCP `instructions` telling the agent to connect devices first.
+
+### Added
+
+- **`create_api_client`.** Makes the OAuth2 client for the REST tools from the device
+  login, so the user no longer creates one in the web UI. It logs in over SSH, runs
+  `sudo` with the password on stdin, and writes a machine client to the IAM drop-in
+  folder `/var/lib/u-os-iam/oauth-clients` in the format of Weidmüller's public
+  u-os-hub-client-rs deploy script. The secret is generated on the device, never
+  appears on a command line, and is not returned. Needs SSH and u-OS 2.12 or later.
+  The client is named after the PC, so running it again replaces its secret instead of
+  adding clients.
+
 ## v1.7.0 — 2026-11-24
 
 ### Added

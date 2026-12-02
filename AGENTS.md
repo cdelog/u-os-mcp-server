@@ -31,7 +31,8 @@ check behind, usually a few asserts in one of the check scripts.
 
 ## What never goes in
 
-- Credentials, device files, `.kiro/`, `dist/`. The MCP config holds device secrets.
+- Credentials, device files, `.kiro/`, `dist/`. Device logins reach the server only
+  through `connect_device`, live in its memory, and are never returned by a tool.
 - Proprietary or internal Weidmüller information: internal hosts and URLs, internal
   repositories and tooling, unreleased versions, employee names. Public sources
   (weidmueller.com, the Support Center, the u-OS docs, Weidmüller's public GitHub) and

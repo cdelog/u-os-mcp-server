@@ -5,9 +5,9 @@
 
 Not affiliated with, endorsed by or supported by Weidmueller.
 
-Exposes all endpoints as MCP tools.  Authenticates via OAuth2 client
-credentials.  Credentials for one device come from environment variables set in
-mcp.json; several devices come from the JSON file named by UOS_DEVICES_FILE.
+Exposes all endpoints as MCP tools and authenticates with OAuth2 client
+credentials. The agent passes each device's address and login to connect_device.
+Nothing about a device is read from the MCP config or written to disk.
 """
 # /// script
 # requires-python = ">=3.10"
@@ -28,6 +28,8 @@ import io
 import json
 import os
 import re
+import shlex
+import socket
 import time
 import zipfile
 from dataclasses import dataclass, field
@@ -66,15 +68,15 @@ __version__ = "1.7.0"
 # ---------------------------------------------------------------------------
 # Devices
 #
-# One device from the UOS_* environment variables, or several from the JSON file
-# named by UOS_DEVICES_FILE. Each device carries its own token and identity
-# cache, so parallel calls to different devices never share a login, and nuance
-# is filtered against the firmware of the device that was actually asked.
+# The agent connects each device with connect_device and the server keeps that
+# login in memory until it exits. Engineers swap devices on one address all the
+# time, so the login belongs in the conversation, where the user can say which
+# device is in front of them, not in a config file the server reads once.
+#
+# Each device carries its own token and identity cache, so parallel calls to
+# different devices never share a login, and nuance is filtered against the
+# firmware of the device that was actually asked.
 # ---------------------------------------------------------------------------
-
-_DEVICE_FIELDS = (
-    "url", "client_id", "client_secret", "ssh_user", "ssh_password", "ssh_key_path",
-)
 
 
 @dataclass
@@ -82,12 +84,12 @@ class Device:
     """One u-OS device: where it is, how to log in, and what is cached about it."""
 
     name: str
-    url: str = ""
+    url: str
+    username: str = "admin"
+    password: str = ""
+    ssh_key_path: str = ""
     client_id: str = ""
     client_secret: str = ""
-    ssh_user: str = "admin"
-    ssh_password: str = ""
-    ssh_key_path: str = ""
     token: dict[str, Any] = field(
         default_factory=lambda: {"access_token": None, "expires_at": 0.0},
     )
@@ -106,73 +108,34 @@ class Device:
         return bool(self.client_id and self.client_secret)
 
     @property
-    def has_ssh(self) -> bool:
-        """Only ssh_exec needs the SSH login."""
-        return bool(self.ssh_password or self.ssh_key_path)
+    def has_login(self) -> bool:
+        """ssh_exec and create_api_client need the device login."""
+        return bool(self.password or self.ssh_key_path)
 
 
-def _make_device(name: str, settings: dict[str, Any], source: str) -> Device:
-    """Build one device, refusing to start on a config mistake and naming it."""
-    unknown = sorted(set(settings) - set(_DEVICE_FIELDS))
-    dev = Device(name=name, **{k: str(v) for k, v in settings.items() if k not in unknown and v})
-    if unknown:
-        problem = f"unknown field(s) {', '.join(unknown)}"
-    elif not dev.url:
-        problem = "missing 'url'"
-    elif bool(dev.client_id) != bool(dev.client_secret):
-        problem = "set both 'client_id' and 'client_secret', or neither"
-    elif not (dev.has_api or dev.has_ssh):
-        problem = (
-            "needs an API client (client_id and client_secret) "
-            "or an SSH login (ssh_password or ssh_key_path)"
-        )
-    else:
-        return dev
-    msg = f"{source}: device '{name}': {problem}"
-    raise SystemExit(msg)
+DEVICES: dict[str, Device] = {}
 
+# Read only to say they are ignored. Versions before 2.0 took device credentials
+# from these, and a config that still sets them would otherwise just see "no
+# device connected" without learning that its secrets are sitting there unused.
+_RETIRED_ENV = tuple(
+    name
+    for name in (
+        "UOS_BASE_URL", "UOS_CLIENT_ID", "UOS_CLIENT_SECRET", "UOS_SSH_USER",
+        "UOS_SSH_PASSWORD", "UOS_SSH_KEY_PATH", "UOS_DEVICES_FILE",
+    )
+    if os.environ.get(name)
+)
 
-def _load_devices() -> dict[str, Device]:
-    """Read the devices file if UOS_DEVICES_FILE is set, else the UOS_* variables."""
-    path = os.environ.get("UOS_DEVICES_FILE", "")
-    if not path:
-        env = {
-            "url": os.environ.get("UOS_BASE_URL"),
-            "client_id": os.environ.get("UOS_CLIENT_ID"),
-            "client_secret": os.environ.get("UOS_CLIENT_SECRET"),
-            "ssh_user": os.environ.get("UOS_SSH_USER"),
-            "ssh_password": os.environ.get("UOS_SSH_PASSWORD"),
-            "ssh_key_path": os.environ.get("UOS_SSH_KEY_PATH"),
-        }
-        return {"default": _make_device("default", env, "UOS_* environment variables")}
-
-    try:
-        # utf-8-sig: Notepad saves with a BOM, which plain utf-8 json.load rejects.
-        with open(path, encoding="utf-8-sig") as f:
-            entries = json.load(f)
-    except (OSError, ValueError) as exc:
-        msg = f"UOS_DEVICES_FILE '{path}': {exc}"
-        raise SystemExit(msg) from exc
-    if not isinstance(entries, dict) or not entries:
-        msg = f"UOS_DEVICES_FILE '{path}': expected an object of device name to settings"
-        raise SystemExit(msg)
-    return {
-        name: _make_device(name, settings if isinstance(settings, dict) else {}, path)
-        for name, settings in entries.items()
-    }
-
-
-DEVICES: dict[str, Device] = _load_devices()
-
-# Every tool takes this parameter. There is no implicit default once several
-# devices are configured, so a system_reboot or factory_reset can never land on
-# whichever device happened to be listed first.
+# Every device tool takes this parameter. There is no implicit default once several
+# devices are connected, so a system_reboot or factory_reset can never land on
+# whichever device happened to be connected first.
 DeviceName = Annotated[
     str | None,
     Field(
         description=(
-            "Device name from list_devices. Required when more than one device "
-            "is configured."
+            "Device name from connect_device or list_devices. Required when more "
+            "than one device is connected."
         ),
     ),
 ]
@@ -188,12 +151,43 @@ def _device(name: str | None) -> Device:
         return next(iter(DEVICES.values()))
     if name is not None and name in DEVICES:
         return DEVICES[name]
+    if not DEVICES:
+        msg = "No device is connected. Call connect_device with its address and login first."
+        if _RETIRED_ENV:
+            msg += (
+                f" The MCP config still sets {', '.join(_RETIRED_ENV)}. This server no "
+                "longer reads device settings from its config: ask the user to delete "
+                "those settings and give you the values instead."
+            )
+        raise ToolError(msg)
     names = ", ".join(DEVICES)
     if name is None:
-        msg = f"Several devices are configured. Pass device as one of: {names}."
+        msg = f"Several devices are connected. Pass device as one of: {names}."
     else:
-        msg = f"No device named '{name}'. Configured devices: {names}."
+        msg = f"No device named '{name}'. Connected devices: {names}."
     raise ToolError(msg)
+
+
+def _device_url(address: str) -> str:
+    """Reduce what the user typed or pasted (an IP, a host, a browser URL) to scheme://host[:port].
+
+    Anything after the host is dropped, so a URL copied from the address bar works
+    and a user:password@ prefix is never kept where list_devices would show it.
+    """
+    text = address.strip()
+    parsed = urlparse(text if "://" in text else f"https://{text}")
+    try:
+        port = parsed.port
+    except ValueError:  # a port that is not a number
+        port, host = None, None
+    else:
+        host = parsed.hostname
+    if parsed.scheme not in ("https", "http") or not host:
+        msg = f"'{address}' is not a device address. Pass an IP address, a host name or a URL."
+        raise ToolError(msg)
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parsed.scheme}://{host}" + (f":{port}" if port else "")
 
 _SUDO_INDICATORS: list[str] = [
     "a password is required",
@@ -245,8 +239,9 @@ async def _get_token(client: httpx.AsyncClient, dev: Device) -> str:
         return cache["access_token"]
     if not dev.has_api:
         msg = (
-            f"No API client configured for device '{dev.name}'. Add client_id and "
-            "client_secret to use the REST tools. ssh_exec works without them."
+            f"No API client for device '{dev.name}'. Call create_api_client to make one "
+            "from the device login, or pass client_id and client_secret to "
+            "connect_device. ssh_exec works without it."
         )
         raise ToolError(msg)
 
@@ -255,15 +250,26 @@ async def _get_token(client: httpx.AsyncClient, dev: Device) -> str:
     creds = base64.b64encode(
         f"{dev.client_id}:{dev.client_secret}".encode(),
     ).decode()
-    resp = await client.post(
-        f"{dev.url}/oauth2/token",
-        headers={
-            "Authorization": f"Basic {creds}",
-            "Content-Type": "application/x-www-form-urlencoded",
-        },
-        content=f"grant_type=client_credentials&scope={_OAUTH_SCOPES}",
-    )
-    resp.raise_for_status()
+    try:
+        resp = await client.post(
+            f"{dev.url}/oauth2/token",
+            headers={
+                "Authorization": f"Basic {creds}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            content=f"grant_type=client_credentials&scope={_OAUTH_SCOPES}",
+        )
+    except httpx.HTTPError as exc:
+        msg = f"Cannot reach device '{dev.name}' at {dev.url}: {exc!r}"
+        raise ToolError(msg) from exc
+    if resp.status_code >= 400:
+        msg = (
+            f"Device '{dev.name}' at {dev.url} refused API client '{dev.client_id}' "
+            f"(HTTP {resp.status_code}). If a different device now answers at this "
+            "address, call connect_device for it. Otherwise call create_api_client "
+            "for a new client, or check the one you were given."
+        )
+        raise ToolError(msg)
     data = resp.json()
     cache["access_token"] = data["access_token"]
     cache["expires_at"] = time.time() + data.get("expires_in", 3600)
@@ -273,6 +279,42 @@ async def _get_token(client: httpx.AsyncClient, dev: Device) -> str:
 def _client() -> httpx.AsyncClient:
     """Create an httpx client that ignores self-signed certs."""
     return httpx.AsyncClient(verify=False, timeout=30.0)
+
+
+async def _send(
+    client: httpx.AsyncClient,
+    dev: Device,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Make one authenticated request to a device.
+
+    A 401 drops the cached token and tries once more with a new one. A token from a
+    device that has since been swapped out reads as 401, and asking for a new token
+    turns that into _get_token's error, which says what to do.
+    """
+
+    async def attempt() -> httpx.Response:
+        token = await _get_token(client, dev)
+        try:
+            return await client.request(
+                method,
+                f"{dev.url}{path}",
+                headers={**(headers or {}), "Authorization": f"Bearer {token}"},
+                **kwargs,
+            )
+        except httpx.HTTPError as exc:
+            msg = f"{method} {path} on device '{dev.name}' at {dev.url} failed: {exc!r}"
+            raise ToolError(msg) from exc
+
+    resp = await attempt()
+    if resp.status_code == 401:
+        dev.token["access_token"] = None
+        resp = await attempt()
+    return resp
 
 
 async def _request(
@@ -285,54 +327,33 @@ async def _request(
     content_type: str | None = None,
 ) -> Any:
     """Make an authenticated request to a u-OS device."""
+    if content_type:
+        body: dict[str, Any] = {
+            "headers": {"Content-Type": content_type},
+            "content": json.dumps(json_body) if json_body else None,
+        }
+    else:
+        body = {"json": json_body}
     async with _client() as client:
-        token = await _get_token(client, dev)
-        headers: dict[str, str] = {"Authorization": f"Bearer {token}"}
-        if content_type:
-            headers["Content-Type"] = content_type
+        resp = await _send(client, dev, method, path, params=params, **body)
 
-        url = f"{dev.url}{path}"
+    if resp.status_code >= 400:
+        return {
+            "error": True,
+            "status": resp.status_code,
+            "body": resp.text,
+        }
 
-        if method == "GET":
-            resp = await client.get(url, headers=headers, params=params)
-        elif method == "POST":
-            resp = await client.post(
-                url, headers=headers, json=json_body, params=params,
-            )
-        elif method == "PUT":
-            resp = await client.put(url, headers=headers, json=json_body)
-        elif method == "PATCH":
-            if content_type:
-                resp = await client.patch(
-                    url,
-                    headers=headers,
-                    content=json.dumps(json_body) if json_body else None,
-                )
-            else:
-                resp = await client.patch(url, headers=headers, json=json_body)
-        elif method == "DELETE":
-            resp = await client.delete(url, headers=headers)
-        else:
-            msg = f"Unsupported method: {method}"
-            raise ValueError(msg)
-
-        if resp.status_code >= 400:
-            return {
-                "error": True,
-                "status": resp.status_code,
-                "body": resp.text,
-            }
-
-        ct = resp.headers.get("content-type", "")
-        if "application/json" in ct:
-            return resp.json()
-        if resp.status_code in (202, 204):
-            return {
-                "status": resp.status_code,
-                "message": "Accepted",
-                "location": resp.headers.get("location"),
-            }
-        return resp.text
+    ct = resp.headers.get("content-type", "")
+    if "application/json" in ct:
+        return resp.json()
+    if resp.status_code in (202, 204):
+        return {
+            "status": resp.status_code,
+            "message": "Accepted",
+            "location": resp.headers.get("location"),
+        }
+    return resp.text
 
 
 def _build_sudo_guidance(user: str, host: str) -> str:
@@ -541,6 +562,13 @@ mcp = MCPServer(
         "Unofficial, community-made MCP server for Weidmueller u-OS devices. "
         "Not affiliated with or supported by Weidmueller."
     ),
+    instructions=(
+        "Before using a device tool, call connect_device with the address and login "
+        "the user gives you. With only a username and password, call create_api_client "
+        "next for the REST tools. When the user says a different device is now at an "
+        "address, call connect_device again: cached details belong to the old device. "
+        "Never repeat a password or secret back to the user."
+    ),
 )
 
 # ===========================================================================
@@ -726,19 +754,18 @@ async def set_network_config(config: dict[str, Any], device: DeviceName = None) 
     """
     dev = _device(device)
     async with _client() as client:
-        token = await _get_token(client, dev)
-        resp = await client.put(
-            f"{dev.url}/u-os-adm/api/v1/network/config",
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
+        resp = await _send(
+            client,
+            dev,
+            "PUT",
+            "/u-os-adm/api/v1/network/config",
+            headers={"Content-Type": "application/json"},
             content=json.dumps(config, separators=(",", ":")).encode(),
         )
-        if resp.status_code >= 400:
-            return {"error": True, "status": resp.status_code, "body": resp.text}
-        ct = resp.headers.get("content-type", "")
-        return resp.json() if "application/json" in ct else resp.text
+    if resp.status_code >= 400:
+        return {"error": True, "status": resp.status_code, "body": resp.text}
+    ct = resp.headers.get("content-type", "")
+    return resp.json() if "application/json" in ct else resp.text
 
 
 @mcp.tool()
@@ -1058,39 +1085,39 @@ async def hub_set_variable(
 # ===========================================================================
 
 
-async def _ssh_run(dev: Device, command: str, timeout: int) -> dict[str, Any]:
+async def _ssh_run(
+    dev: Device, command: str, timeout: int, stdin: str | None = None,
+) -> dict[str, Any]:
     """Run one command over SSH and return the raw result dict.
 
     Split out from ssh_exec so the tool has a single exit point to hang nuance
     off. Every failure mode here returns a dict rather than raising, so the
     caller always has something to decorate.
     """
-    from urllib.parse import urlparse
-
     host = urlparse(dev.url).hostname
 
     connect_kwargs: dict[str, Any] = {
         "host": host,
-        "username": dev.ssh_user,
+        "username": dev.username,
         "known_hosts": None,
     }
 
     if dev.ssh_key_path:
         connect_kwargs["client_keys"] = [dev.ssh_key_path]
-    elif dev.ssh_password:
-        connect_kwargs["password"] = dev.ssh_password
+    elif dev.password:
+        connect_kwargs["password"] = dev.password
     else:
         return {
             "error": (
-                f"No SSH login configured for device '{dev.name}'. Set ssh_password or "
-                "ssh_key_path (UOS_SSH_PASSWORD or UOS_SSH_KEY_PATH for a single device)."
+                f"No login for device '{dev.name}'. Call connect_device with its "
+                "username and password, or ssh_key_path."
             ),
         }
 
     try:
         async with asyncssh.connect(**connect_kwargs) as conn:
             result = await asyncio.wait_for(
-                conn.run(command, check=False),
+                conn.run(command, check=False, input=stdin),
                 timeout=timeout,
             )
             stdout = result.stdout.strip() if result.stdout else ""
@@ -1131,7 +1158,10 @@ async def _ssh_run(dev: Device, command: str, timeout: int) -> dict[str, Any]:
         }
     except asyncssh.PermissionDenied:
         return {
-            "error": f"SSH permission denied on device '{dev.name}'. Check its SSH login.",
+            "error": (
+                f"SSH permission denied on device '{dev.name}'. Check the username and "
+                "password given to connect_device."
+            ),
             "stdout": "",
             "stderr": "",
             "exit_status": -1,
@@ -1160,7 +1190,7 @@ async def ssh_exec(command: str, timeout: int = 30, device: DeviceName = None) -
 
     Prerequisites:
     - SSH must be enabled on the device (u-OS Administration > Security > SSH toggle).
-    - The device needs an SSH login (ssh_password or ssh_key_path, see list_devices).
+    - The device needs a login: a password or ssh_key_path passed to connect_device.
 
     The device runs DALOS (Distributed Automation Linux Operating System), based on
     Yocto/BusyBox.
@@ -1203,23 +1233,236 @@ async def ssh_exec(command: str, timeout: int = 30, device: DeviceName = None) -
 
 
 # ===========================================================================
-# UTILITY — Composite tools
+# SESSION — connecting devices and making their API clients
 # ===========================================================================
+
+# Weidmueller's IAM reads machine clients from this directory on u-OS 2.12 and
+# later. The file format follows Weidmueller's public deploy script,
+# u-os-hub-client-rs/examples/scripts/build_and_deploy_hub_examples_on_device.sh.
+# The documented REST route, POST /u-os-iam/api/v1/auth/clients, cannot make the
+# first client: it needs a token with u-os-iam.write, and the only documented way
+# to get a token is an existing client.
+_IAM_CLIENT_DIR = "/var/lib/u-os-iam/oauth-clients"
+_IAM_HASH_SCRIPT = "/usr/sbin/generate-pbkdf2-sha256-hash.sh"
+_IAM_TOO_OLD = 3  # exit status of the client script on a device without the hash script
+_CLIENT_READY_SECONDS = 20
+
+
+def _api_client_id() -> str:
+    """Name the client after this PC, so two PCs sharing a device keep separate secrets.
+
+    u-OS accepts machine client names matching ^[a-z]([a-z0-9_]{0,61}[a-z0-9])?$.
+    """
+    host = re.sub(r"[^a-z0-9]+", "_", socket.gethostname().lower()).strip("_")
+    return f"uos_mcp_{host}"[:63].rstrip("_")
+
+
+def _api_client_script(client_id: str) -> str:
+    """Shell, run as root, that writes an IAM drop-in client and prints its new secret.
+
+    The secret is made on the device and leaves it only on stdout, so it never
+    appears on a command line. The IAM keeps only its PBKDF2 hash.
+    """
+    client = {
+        "id": client_id,
+        "redirectUrl": [],
+        "postLogoutRedirectURL": [],
+        "applicationType": "web",
+        "authMethod": "client_secret_basic",
+        "loginUrl": "",
+        "responseTypes": [],
+        "grantTypes": ["client_credentials"],
+        "accessTokenType": "bearer",
+        "idTokenUserinfoClaimsAssertion": True,
+        "clockSkew": 0,
+        "scopeWhitelist": _OAUTH_SCOPES.split(),
+        "grantAllScopes": False,
+        "addType": "ClientAutoGenerated",
+    }
+    q = shlex.quote
+    return "\n".join([
+        "set -eu",
+        f"[ -x {q(_IAM_HASH_SCRIPT)} ] || exit {_IAM_TOO_OLD}",
+        "secret=$(openssl rand -hex 32)",
+        f'hash=$(printf "%s" "$secret" | {q(_IAM_HASH_SCRIPT)})',
+        f"mkdir -p {q(_IAM_CLIENT_DIR)}",
+        f"chmod 755 {q(_IAM_CLIENT_DIR)}",
+        f"tmp=$(mktemp {q(f'{_IAM_CLIENT_DIR}/.{client_id}.XXXXXX')})",
+        "trap 'rm -f -- \"$tmp\"' EXIT",
+        f"jq -n --argjson client {q(json.dumps(client))} --arg secret \"$hash\" "
+        "'$client + {secret: $secret}' > \"$tmp\"",
+        'chmod 644 "$tmp"',
+        f'mv -f -- "$tmp" {q(f"{_IAM_CLIENT_DIR}/{client_id}.json")}',
+        'printf "%s\\n" "$secret"',
+    ])
+
+
+async def _await_client(dev: Device) -> bool:
+    """Wait for the IAM to accept a new client. It reads its directory a moment later."""
+
+    async def poll() -> None:
+        async with _client() as client:
+            while True:
+                with contextlib.suppress(ToolError):
+                    await _get_token(client, dev)
+                    return
+                await asyncio.sleep(1)
+
+    try:
+        await asyncio.wait_for(poll(), _CLIENT_READY_SECONDS)
+    except asyncio.TimeoutError:
+        return False
+    return True
+
+
+@mcp.tool()
+async def connect_device(
+    url: str,
+    username: str = "admin",
+    password: str | None = None,
+    client_id: str | None = None,
+    client_secret: str | None = None,
+    ssh_key_path: str | None = None,
+    device: Annotated[
+        str | None,
+        Field(description="Name for this device in later calls. Defaults to its host."),
+    ] = None,
+) -> Any:
+    """Connect a u-OS device for this session, with the login the user gave you.
+
+    Call it once per device, before any other device tool. It does not contact the
+    device. The login stays in this server's memory until the server stops. It is
+    never written to disk and no tool returns it.
+
+    Args:
+        url: The device's IP address, host name or URL.
+        username: The u-OS user, "admin" unless the user says otherwise.
+        password: That user's password. ssh_exec and create_api_client use it.
+        client_id: An OAuth2 client for the REST tools, if the user has one.
+            Without it, call create_api_client next.
+        client_secret: That client's secret.
+        ssh_key_path: A private key file on this PC for ssh_exec, instead of the password.
+
+    Connecting with a name or url already in use replaces that device and drops its
+    cached token and firmware details. Do it whenever the user swaps the device at
+    an address.
+    """
+    address = _device_url(url)
+    name = (device or "").strip() or str(urlparse(address).hostname)
+    new = Device(
+        name=name,
+        url=address,
+        username=username or "admin",
+        password=password or "",
+        ssh_key_path=ssh_key_path or "",
+        client_id=client_id or "",
+        client_secret=client_secret or "",
+    )
+    if bool(new.client_id) != bool(new.client_secret):
+        msg = "Pass both client_id and client_secret, or neither."
+        raise ToolError(msg)
+    if not (new.has_api or new.has_login):
+        msg = "Pass the device password, or an API client (client_id and client_secret)."
+        raise ToolError(msg)
+
+    replaced = [n for n, d in DEVICES.items() if n == name or d.url == address]
+    for old in replaced:
+        del DEVICES[old]
+    DEVICES[name] = new
+
+    result: dict[str, Any] = {
+        "device": name, "url": address, "api_client": new.has_api, "login": new.has_login,
+    }
+    if replaced:
+        result["replaced"] = replaced
+    if not new.has_api:
+        result["next"] = "Call create_api_client for the REST tools. ssh_exec works now."
+    return result
+
+
+@mcp.tool()
+async def create_api_client(device: DeviceName = None) -> Any:
+    """Make an OAuth2 client for the REST tools from the device login, and use it.
+
+    Call it after connect_device when the user gave a username and password but no
+    client_id. It logs in over SSH and writes the client with sudo, so it needs SSH
+    enabled on the device (u-OS Administration > Security), a user with admin rights
+    and u-OS 2.12 or later. Without those, the user creates a client in the u-OS web
+    UI (Settings > OAuth2, grant type client_credentials, the u-os-adm.* and hub.*
+    scopes) and you pass it to connect_device.
+
+    The client is named after this PC. Calling this again gives that client a new
+    secret, so clients do not pile up on the device. The secret stays in this server
+    and is not returned.
+    """
+    dev = _device(device)
+    if not dev.has_login:
+        msg = (
+            f"create_api_client logs in to '{dev.name}' over SSH. Call connect_device "
+            "with the device's username and password first."
+        )
+        raise ToolError(msg)
+
+    client_id = _api_client_id()
+    result = await _ssh_run(
+        dev,
+        f"sudo -S -p '' sh -c {shlex.quote(_api_client_script(client_id))}",
+        60,
+        stdin=f"{dev.password}\n" if dev.password else None,
+    )
+    web_ui = (
+        "Otherwise ask the user to create a client in the u-OS web UI and pass it to "
+        "connect_device."
+    )
+    if "error" in result:
+        msg = (
+            f"{result['error']} create_api_client needs SSH enabled on the device "
+            f"(u-OS Administration > Security). {web_ui}"
+        )
+        raise ToolError(msg)
+    if result["exit_status"] == _IAM_TOO_OLD:
+        msg = f"Device '{dev.name}' needs u-OS 2.12 or later for create_api_client. {web_ui}"
+        raise ToolError(msg)
+    lines = result["stdout"].splitlines()
+    secret = lines[-1].strip() if lines else ""
+    if result["exit_status"] != 0 or not re.fullmatch(r"[0-9a-f]{64}", secret):
+        # stderr only: stdout may hold the secret.
+        detail = result["stderr"] or f"exit status {result['exit_status']}"
+        msg = (
+            f"Creating the client on '{dev.name}' failed: {detail}. The user needs "
+            f"admin rights on the device. {web_ui}"
+        )
+        raise ToolError(msg)
+
+    dev.client_id, dev.client_secret = client_id, secret
+    dev.token["access_token"] = None
+    if not await _await_client(dev):
+        msg = (
+            f"Client '{client_id}' was written to '{dev.name}', but the device has not "
+            f"accepted it after {_CLIENT_READY_SECONDS} s. Try a REST tool again in a minute."
+        )
+        raise ToolError(msg)
+    return {"device": dev.name, "client_id": client_id, "api_client": True}
 
 
 @mcp.tool()
 async def list_devices() -> Any:
-    """List the configured u-OS devices. Pass a name as `device` to the other tools.
+    """List the devices connected this session. Pass a name as `device` to the other tools.
 
-    api_client tells whether the REST tools work for that device, ssh_login whether
-    ssh_exec does. Credentials are never returned.
+    api_client tells whether the REST tools work for that device, login whether
+    ssh_exec and create_api_client do. Credentials are never returned.
     """
     return {
         "devices": [
-            {"name": d.name, "url": d.url, "api_client": d.has_api, "ssh_login": d.has_ssh}
+            {"name": d.name, "url": d.url, "api_client": d.has_api, "login": d.has_login}
             for d in DEVICES.values()
         ],
     }
+
+
+# ===========================================================================
+# UTILITY — Composite tools
+# ===========================================================================
 
 
 @mcp.tool()
@@ -1232,12 +1475,11 @@ async def device_summary(device: DeviceName = None) -> Any:
     """
     dev = _device(device)
     async with _client() as client:
-        token = await _get_token(client, dev)
-        headers = {"Authorization": f"Bearer {token}"}
-        base = dev.url
+        # One token up front, so the six parallel calls below share it.
+        await _get_token(client, dev)
 
         async def _get(path: str) -> Any:
-            resp = await client.get(f"{base}{path}", headers=headers)
+            resp = await _send(client, dev, "GET", path)
             if resp.status_code >= 400:
                 return {"error": True, "status": resp.status_code}
             ct = resp.headers.get("content-type", "")

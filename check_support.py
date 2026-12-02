@@ -20,14 +20,7 @@ import zipfile
 
 import httpx
 
-os.environ.pop("UOS_DEVICES_FILE", None)
-os.environ.update(
-    UOS_BASE_URL="https://10.0.0.1",
-    UOS_CLIENT_ID="env-id",
-    UOS_CLIENT_SECRET="env-secret",
-)
-
-import uos_mcp_server as s  # imported after the environment is set, on purpose
+import uos_mcp_server as s
 
 DAM = "https://assets.dam.weidmueller.com/assets/api/0000/Original/"
 

@@ -290,10 +290,6 @@ Write-Host "      Nuance set validated ($nuanceResult)"
 # entry. Pin the precedence here so it cannot regress silently again.
 Push-Location $bundleDir
 $detectProbe = @(
-    "import os",
-    "os.environ.setdefault('UOS_BASE_URL', 'https://127.0.0.1:9')",
-    "os.environ.setdefault('UOS_CLIENT_ID', 'build-verify')",
-    "os.environ.setdefault('UOS_CLIENT_SECRET', 'build-verify')",
     "import uos_mcp_server as s",
     # Nameplate order: HardwareVersion precedes SoftwareVersion.
     "np = {'ManufacturerProductType': 'UC20-WL2000-AC', 'HardwareVersion': '01.23.00', 'SoftwareVersion': '2.8.0'}",
@@ -315,8 +311,8 @@ Write-Host "      Version/model detection validated"
 $ErrorActionPreference = "Stop"
 
 # Drive the shim end to end: it must find its own interpreter, start the server,
-# and answer an MCP initialize. Dummy credentials on an unroutable address, so
-# no device is contacted. Catches a broken shim before the zip is cut.
+# and answer an MCP initialize. The server starts with no device connected, so
+# none is contacted. Catches a broken shim before the zip is cut.
 $initRequest = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"build-verify","version":"1.0"}}}'
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -325,13 +321,6 @@ $psi.UseShellExecute = $false
 $psi.RedirectStandardInput = $true
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
-foreach ($kv in @{
-    UOS_BASE_URL      = "https://127.0.0.1:9"
-    UOS_CLIENT_ID     = "build-verify"
-    UOS_CLIENT_SECRET = "build-verify"
-}.GetEnumerator()) {
-    $psi.EnvironmentVariables[$kv.Key] = $kv.Value
-}
 
 $shimProc = [System.Diagnostics.Process]::Start($psi)
 $shimProc.StandardInput.WriteLine($initRequest)
