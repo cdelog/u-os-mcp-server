@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: 2026 Christopher Deloglos
+#
+# SPDX-License-Identifier: MIT
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+*.egg
+*.spec
+
+# Build output. build.ps1 assembles the bundle in dist\standalone\; deploy.ps1
+# installs it to an external prefix (default C:\Tools\uos-mcp-server). Never run the
+# server from dist\standalone\ -- a running server locks the files the next build
+# must delete.
+#
+# Nothing under dist/ is tracked. The release zip is ~32 MB, and git never forgets a
+# blob. Releases are attached to GitHub releases instead. See "Build and deploy" in
+# README.md.
+dist/
+
+# Local agent and editor config. .kiro/settings/mcp.json holds device credentials.
+.kiro/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Ruff cache
+.ruff_cache/
+
+# uv lock file (local, not needed for distribution)
+uv.lock

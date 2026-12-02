@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: 2026 Christopher Deloglos
+#
+# SPDX-License-Identifier: MIT
+
+[project]
+name = "uos-mcp-server"
+version = "1.7.0"
+description = "Unofficial, community-made MCP server for Weidmüller u-OS devices"
+authors = [
+    { name = "Christopher Deloglos", email = "13142241+cdelog@users.noreply.github.com" },
+]
+license = { text = "MIT" }
+readme = "README.md"
+requires-python = ">=3.10"
+
+# No keywords/classifiers/urls: this is not published to an index. Delivery is the
+# standalone bundle built by build.ps1. If that ever changes, note that a wheel
+# built from here currently omits uos_nuance.py -- hatchling infers a single
+# top-level module from the project name -- which would silently ship a server
+# with no nuance at all. A [tool.hatch.build] include list would be needed first.
+dependencies = [
+    "mcp[cli]>=1.0.0",
+    "httpx>=0.27.0",
+    "asyncssh>=2.14.0",
+    "pypdf>=5.0.0",
+]
+
+# Deliberately no [project.scripts]. The console-script entry point it declared
+# generated exactly the kind of launcher build.ps1 strips from the bundle: a
+# trampoline with the build-time interpreter path baked in, dead as soon as the
+# bundle is extracted elsewhere. uos-mcp-server.exe (launcher/launcher.cs) exists
+# because it resolves its own location instead.
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 99
+
+[tool.ruff.lint]
+select = [
+    "F",      # pyflakes
+    "E",      # pycodestyle errors
+    "W",      # pycodestyle warnings
+    "I",      # isort
+    "N",      # pep8-naming
+    "UP",     # pyupgrade
+    "B",      # flake8-bugbear
+    "A",      # flake8-builtins
+    "COM",    # flake8-commas
+    "C4",     # flake8-comprehensions
+    "T20",    # flake8-print
+    "SIM",    # flake8-simplify
+    "TCH",    # flake8-type-checking
+    "RUF",    # ruff-specific rules
+]
+ignore = [
+    "COM812", # trailing comma (conflicts with formatter)
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["uos_mcp_server", "uos_nuance"]
