@@ -14,7 +14,7 @@ tool got to this point.
 - **Device logins come from the agent, not the MCP config.** The new
   `connect_device` tool takes a device's address, the u-OS username and password,
   and an OAuth2 client if there is one. The server keeps them in memory for the
-  session and writes nothing to disk. Engineers swap devices on one address all day,
+  session and writes nothing to disk on the PC. Engineers swap devices on one address all day,
   and a config read once at startup could not follow that.
 - **Breaking:** `UOS_BASE_URL`, `UOS_CLIENT_ID`, `UOS_CLIENT_SECRET`, `UOS_SSH_USER`,
   `UOS_SSH_PASSWORD`, `UOS_SSH_KEY_PATH` and `UOS_DEVICES_FILE` are no longer read.
@@ -26,20 +26,69 @@ tool got to this point.
 - A REST call that gets 401 drops the cached token and asks for a new one, once. A
   token from a swapped-out device used to come back as a bare 401, and a refused
   client as "Error executing tool". Both now say which device refused and what to do.
-- `list_devices` reports `login` instead of `ssh_login`, since the same login now also
+- `list_devices` reports `ssh` instead of `ssh_login`, since the same login now also
   makes API clients.
 - The server sends MCP `instructions` telling the agent to connect devices first.
+
+### Fixed
+
+Seven blind agents (Claude Haiku 4.5 and Sonnet 4.6, GPT-5.3 Codex, DeepSeek, two
+flash models and Flint) each ran the server against a real UC20-WL2000-AC and kept a
+ledger. Their shared findings:
+
+- **`connect_device` now proves the login against the device** and reports `ssh` and
+  `api_client` for what it checked. It used to report `login: true` for any stored
+  password, so a wrong password or an unreachable address looked like success and only
+  failed several tool calls later. A failed check now raises, naming the device, and
+  does not register it.
+- **`ssh_exec` runs `sudo` for you.** It feeds the device password to `sudo -S` on
+  stdin, so `sudo docker ps` works without the engineer hand-editing sudoers first. The
+  guidance that used to tell the user to enable passwordless sudo is gone; a real sudo
+  refusal now says the login lacks admin rights.
+- **List responses are wrapped as `{"items": [...]}`.** `hub_list_providers` and
+  `hub_get_variables` returned a bare JSON array, which the MCP SDK streams as separate
+  objects the model reads as unrelated results.
+- **A write returns `{"ok": true}`** instead of `null`, so `hub_set_variable` confirms
+  it worked.
+- **`get_logging_report` saves the archive to a file** under `UOS_DOWNLOAD_DIR` and
+  returns its path and SHA-256, like `support_download`. It used to return the gzip
+  bytes inline, which came back as mojibake. A bad report ID now explains that the
+  resource_id from `get_operation` is needed, not the operation_id.
+- **`create_logging_report` 409 carries a hint** to wait and fetch the latest report,
+  rather than a bare status with no operation_id to poll.
+- **Log entries are unwrapped.** u-OS returns some as `skipped journal entry: {...}`,
+  which read as a parse failure in this server; the real message and priority are now
+  lifted out.
+- **`support_search` validates `types`** against the real Support Center values
+  (`Download`, `OnlineDocumentation`, `FAQ`, `VideoTutorial`, `ExternalLink`,
+  `Product`) and names them, instead of letting a documented-but-wrong `Documentation`
+  reach the API as an opaque HTTP 400.
+- Tool text corrected: `ssh_exec` named interfaces `eth-x4..eth-x7`/`usb-x1`, but this
+  hardware uses `eth0`/`eth1`/`usb0`; `get_network_config` now says it lists configured
+  interfaces only and points at `get_network_state` for the one carrying the
+  connection; `get_security_config` notes some firmware has no SSH field; the LED mode
+  values are documented.
+- A device URL with the default port (`:443` for https, `:80` for http) is normalized
+  away, so the same device typed with and without it is one entry, not two.
+
+Known limitation: one server process is shared by every chat in the same MCP client.
+Two chats driving the same device can replace each other's connection. Give each device
+its own name, or run them against different devices.
 
 ### Added
 
 - **`create_api_client`.** Makes the OAuth2 client for the REST tools from the device
-  login, so the user no longer creates one in the web UI. It logs in over SSH, runs
-  `sudo` with the password on stdin, and writes a machine client to the IAM drop-in
-  folder `/var/lib/u-os-iam/oauth-clients` in the format of Weidmüller's public
-  u-os-hub-client-rs deploy script. The secret is generated on the device, never
-  appears on a command line, and is not returned. Needs SSH and u-OS 2.12 or later.
-  The client is named after the PC, so running it again replaces its secret instead of
-  adding clients.
+  login, so the user no longer creates one in the web UI. It logs in over SSH and runs
+  `sudo` with the password on stdin. On u-OS 2.12 and later it writes a machine client
+  to the IAM drop-in folder `/var/lib/u-os-iam/oauth-clients`, in the format of
+  Weidmüller's public u-os-hub-client-rs deploy script. On earlier releases it calls
+  the Ory Hydra admin socket, as the device's own `hydra-client-creator.sh` does.
+  Checked live on a UC20-WL2000-AC with u-OS 2.8.0. The secret is generated on the
+  device, never appears on a command line, and is not returned.
+- The client is named after the PC, and its ID and secret are kept on the device with
+  `systemd-creds`, as Weidmüller's scripts keep theirs. Later sessions and parallel
+  agents reuse it under a lock, so they don't pile up clients or rotate each other's
+  secret. A stored client the device no longer accepts is replaced.
 
 ## v1.7.0 — 2026-11-24
 

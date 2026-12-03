@@ -187,7 +187,8 @@ def _device_url(address: str) -> str:
         raise ToolError(msg)
     if ":" in host:
         host = f"[{host}]"
-    return f"{parsed.scheme}://{host}" + (f":{port}" if port else "")
+    default_port = {"https": 443, "http": 80}[parsed.scheme]
+    return f"{parsed.scheme}://{host}" + (f":{port}" if port and port != default_port else "")
 
 _SUDO_INDICATORS: list[str] = [
     "a password is required",
@@ -346,32 +347,20 @@ async def _request(
 
     ct = resp.headers.get("content-type", "")
     if "application/json" in ct:
-        return resp.json()
+        data = resp.json()
+        # The SDK turns a returned list into one content block per item, which
+        # models read as a stream of unrelated objects.
+        return {"items": data} if isinstance(data, list) else data
     if resp.status_code in (202, 204):
         return {
             "status": resp.status_code,
             "message": "Accepted",
             "location": resp.headers.get("location"),
         }
+    if not resp.content:
+        # A Data Hub write answers 200 with no body, which reached the model as null.
+        return {"status": resp.status_code, "ok": True}
     return resp.text
-
-
-def _build_sudo_guidance(user: str, host: str) -> str:
-    """Build the sudo guidance message returned when passwordless sudo is missing."""
-    return (
-        "This command requires root privileges, but passwordless sudo is not "
-        "enabled for the SSH user. This is a security feature — the user must "
-        "manually SSH into the device to enable it.\n\n"
-        "Tell the user to run the following commands:\n\n"
-        f"  ssh {user}@{host}\n\n"
-        "Then enable passwordless sudo:\n\n"
-        f"  sudo sh -c 'echo \"{user} ALL=(ALL) NOPASSWD: ALL\" "
-        f"> /etc/sudoers.d/{user}-nopasswd && chmod 440 "
-        f"/etc/sudoers.d/{user}-nopasswd'\n\n"
-        "Once done, retry the command. When finished with privileged operations, "
-        "disable it with:\n\n"
-        f"  sudo rm /etc/sudoers.d/{user}-nopasswd\n"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -672,6 +661,9 @@ async def uos_nuance_doc() -> str:
 # ===========================================================================
 
 
+_SKIPPED_JOURNAL_ENTRY = "skipped journal entry: "
+
+
 @mcp.tool()
 async def get_logging_entries(
     cursor: str | None = None,
@@ -683,7 +675,8 @@ async def get_logging_entries(
     """Get all log entries from the u-OS device. Supports pagination and filtering.
 
     Returns items[] with timestamp, message, source. Use next_cursor for pagination.
-    The 'sources' param filters by exact source ID (use get_logging_sources to list them).
+    The 'sources' param filters by exact source ID, such as 'nginx' or 'u-os-adm'
+    (get_logging_sources lists them). An unknown ID returns no entries, not an error.
     Note: the source in returned entries may differ from the filter — systemd/init
     messages about a service appear with source 'init', not the service name.
     """
@@ -696,9 +689,20 @@ async def get_logging_entries(
         params["sources"] = sources
     if filter_msgs:
         params["filter_msgs"] = filter_msgs
-    return await _request(
+    result = await _request(
         _device(device), "GET", "/u-os-adm/api/v1/logging/entries", params=params,
     )
+    # u-OS 2.8.0 returns some entries as "skipped journal entry: <the raw journal
+    # fields>". Agents took those for a parsing failure in this server, so the
+    # journal's own message and priority are lifted out.
+    for item in result.get("items", []) if isinstance(result, dict) else []:
+        message = item.get("message")
+        if isinstance(message, str) and message.startswith(_SKIPPED_JOURNAL_ENTRY):
+            with contextlib.suppress(ValueError, AttributeError):
+                raw = json.loads(message[len(_SKIPPED_JOURNAL_ENTRY):])
+                item["message"] = raw.get("MESSAGE", message)
+                item["priority"] = raw.get("PRIORITY")
+    return result
 
 
 @mcp.tool()
@@ -706,21 +710,51 @@ async def create_logging_report(device: DeviceName = None) -> Any:
     """Trigger generation of a system log report. Returns operation_id for polling.
 
     The report is a gzipped tar archive. Poll with get_operation(operation_id) until
-    status is COMPLETED, then retrieve with get_logging_report(resource_id).
+    status is COMPLETED, then call get_logging_report, which saves it to a file.
     Only one report can generate at a time (409 if already in progress).
     """
-    return await _request(_device(device), "POST", "/u-os-adm/api/v1/logging/reports")
+    result = await _request(_device(device), "POST", "/u-os-adm/api/v1/logging/reports")
+    if isinstance(result, dict) and result.get("status") == 409:
+        result["hint"] = (
+            "Another report is being generated. Wait a minute, then call "
+            "get_logging_report: it fetches the latest finished report."
+        )
+    return result
 
 
 @mcp.tool()
-async def get_logging_report(report_id: str, device: DeviceName = None) -> Any:
-    """Download a generated log report by its ID. Returns binary (gzipped tar).
+async def get_logging_report(
+    report_id: str = "report.tar.gz", device: DeviceName = None,
+) -> Any:
+    """Save the latest finished log report to a file on this PC and return its path.
 
-    The report_id is typically 'report.tar.gz' (from the operation's resource_id).
+    Args:
+        report_id: The resource_id get_operation returns once the report is
+            COMPLETED. Not the operation_id. It is usually 'report.tar.gz'.
+
+    The file is a gzipped tar archive, saved under UOS_DOWNLOAD_DIR.
     """
-    return await _request(
-        _device(device), "GET", f"/u-os-adm/api/v1/logging/reports/{report_id}",
-    )
+    dev = _device(device)
+    async with _client() as client:
+        resp = await _send(client, dev, "GET", f"/u-os-adm/api/v1/logging/reports/{report_id}")
+    if resp.status_code >= 400:
+        result: dict[str, Any] = {
+            "error": True, "status": resp.status_code, "body": resp.text[:500],
+        }
+        if resp.status_code == 404:
+            result["hint"] = (
+                "No finished report under that ID. Pass the resource_id from "
+                "get_operation, usually report.tar.gz, once its status is COMPLETED."
+            )
+        return result
+    os.makedirs(UOS_DOWNLOAD_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    filename = _UNSAFE_FILE_NAME.sub("_", f"{dev.name}-{stamp}-{report_id}")
+    path = os.path.join(UOS_DOWNLOAD_DIR, filename)
+    with open(path, "wb") as out:
+        out.write(resp.content)
+    data = resp.content
+    return {"path": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
 @mcp.tool()
@@ -736,7 +770,11 @@ async def get_logging_sources(device: DeviceName = None) -> Any:
 
 @mcp.tool()
 async def get_network_config(device: DeviceName = None) -> Any:
-    """Get the current network configuration (interfaces, IPs, DHCP, DNS)."""
+    """Get the current network configuration (interfaces, IPs, DHCP, DNS).
+
+    It lists configured interfaces only. The USB service interface, and which
+    interface carries a connection, show in get_network_state.
+    """
     return await _request(_device(device), "GET", "/u-os-adm/api/v1/network/config")
 
 
@@ -831,7 +869,11 @@ async def factory_reset(device: DeviceName = None) -> Any:
 
 @mcp.tool()
 async def get_security_config(device: DeviceName = None) -> Any:
-    """Get security settings (e.g. root_access enabled/disabled)."""
+    """Get security settings (e.g. root_access enabled/disabled).
+
+    Some firmware, 2.8.0 among them, has no SSH setting here. connect_device
+    reports ssh: true when it could log in over SSH.
+    """
     return await _request(_device(device), "GET", "/u-os-adm/api/v1/security/config")
 
 
@@ -937,34 +979,20 @@ async def set_update_config(config: dict[str, Any], device: DeviceName = None) -
 
 @mcp.tool()
 async def hub_list_providers(device: DeviceName = None) -> Any:
-    """List all Data Hub providers.
+    """List all Data Hub providers, as {"items": [...]}.
 
-    NOTE: If no I/O-related provider (e.g. 'codesys', 'io_configurator') appears
-    in the results, the u-Remote I/O slices may not be visible through the Data Hub.
-    This typically means the I/O Configurator has not scanned and deployed the bus
-    configuration. To fix: open the u-OS web UI at /io-configurator/#/overview,
-    click 'Scan' to detect connected slices, then 'Deploy' to activate the bus.
+    NOTE: The I/O provider is u_os_sbm. If it is missing, the u-Remote I/O slices
+    are not visible through the Data Hub. This typically means the I/O Configurator
+    has not scanned and deployed the bus configuration. To fix: open the u-OS web
+    UI at /io-configurator/#/overview, click 'Scan' to detect connected slices, then
+    'Deploy' to activate the bus.
 
     See docs://u-os-nuance for Data Hub behaviour that depends on the u-OS version.
-
-    Returns:
-        Dict with an "items" list of providers. The Data Hub answers this endpoint
-        with a stream rather than an object, so the list is wrapped to give nuance
-        somewhere to attach -- _attach_nuance only decorates dicts, and without the
-        wrapper the Data Hub rules were silently dropped on the one tool that
-        carries them.
     """
     dev = _device(device)
-    providers = await _request(dev, "GET", "/u-os-hub/api/v1/providers")
-
-    # An error response is already a dict and must not be nested under "items".
-    if isinstance(providers, dict):
-        return await _attach_nuance(dev, providers, "data_hub")
-
-    if not isinstance(providers, list):
-        providers = [providers]
-
-    return await _attach_nuance(dev, {"items": providers}, "data_hub")
+    return await _attach_nuance(
+        dev, await _request(dev, "GET", "/u-os-hub/api/v1/providers"), "data_hub",
+    )
 
 
 @mcp.tool()
@@ -974,7 +1002,7 @@ async def hub_get_variables(
     definition: bool = False,
     device: DeviceName = None,
 ) -> Any:
-    """List variable values from a Data Hub provider.
+    """List variable values from a Data Hub provider, as {"items": [...]}.
 
     Args:
         provider_id: Provider ID (e.g. 'u_os_adm', 'u_os_sbm', 'u_os_ledc').
@@ -985,7 +1013,8 @@ async def hub_get_variables(
     - u_os_adm: device nameplate/identity only
     - u_os_sbm: System Bus Manager — I/O process data (only present after IO
       Configurator scan+deploy)
-    - u_os_ledc: front panel LED state (user LEDs are READ_WRITE)
+    - u_os_ledc: front panel LED state. The user LEDs are READ_WRITE, with modes
+      such as OFF, ON and BLINK_SLOW.
 
     I/O variable naming: <module_type>_<slot>.process_data.channel_<N>.<di|ai|ao>
     Channels are 0-indexed: physical channel 1 = channel_0, channel 5 = channel_4.
@@ -1085,6 +1114,20 @@ async def hub_set_variable(
 # ===========================================================================
 
 
+_SUDO_START = re.compile(r"(^|[|&;]|\$\()(\s*)sudo\b")
+
+
+def _with_sudo_password(command: str, password: str) -> tuple[str, str | None]:
+    """Rewrite the first sudo in a command to read its password on stdin.
+
+    Returns the command and the text to feed it. A command with no sudo, or a device
+    with no password (key-based login), is returned unchanged with no feed.
+    """
+    if password and _SUDO_START.search(command):
+        return _SUDO_START.sub(r"\1\2sudo -S -p ''", command, count=1), f"{password}\n"
+    return command, None
+
+
 async def _ssh_run(
     dev: Device, command: str, timeout: int, stdin: str | None = None,
 ) -> dict[str, Any]:
@@ -1114,17 +1157,26 @@ async def _ssh_run(
             ),
         }
 
+    # A plain `sudo` prompts on a tty the run has none of, so a password command is
+    # rewritten to feed the login password on stdin. The server holds it already;
+    # the engineer enabling passwordless sudo by hand helped no one.
+    feed = stdin
+    if feed is None:
+        command, feed = _with_sudo_password(command, dev.password)
+
     try:
         async with asyncssh.connect(**connect_kwargs) as conn:
             result = await asyncio.wait_for(
-                conn.run(command, check=False, input=stdin),
+                conn.run(command, check=False, input=feed),
                 timeout=timeout,
             )
             stdout = result.stdout.strip() if result.stdout else ""
             stderr = result.stderr.strip() if result.stderr else ""
             exit_status = result.exit_status
 
-            # Detect sudo password failure and provide actionable guidance
+            # Only a genuine sudo password failure gets guidance. A password was fed
+            # above, so this fires when the login itself lacks sudo rights, not when
+            # a tty was missing.
             combined = f"{stdout} {stderr}"
             if exit_status != 0 and any(ind in combined for ind in _SUDO_INDICATORS):
                 return {
@@ -1132,8 +1184,10 @@ async def _ssh_run(
                     "stderr": stderr,
                     "exit_status": exit_status,
                     "sudo_error": True,
-                    "sudo_guidance": _build_sudo_guidance(
-                        connect_kwargs["username"], connect_kwargs["host"],
+                    "sudo_guidance": (
+                        f"User '{dev.username}' on device '{dev.name}' cannot use sudo, "
+                        "or its password was refused. Check that this user has admin "
+                        "rights on the device."
                     ),
                 }
 
@@ -1195,15 +1249,13 @@ async def ssh_exec(command: str, timeout: int = 30, device: DeviceName = None) -
     The device runs DALOS (Distributed Automation Linux Operating System), based on
     Yocto/BusyBox.
     Common utilities: ip, cat, ls, journalctl, fw_printenv, mount, df, free,
-    top -bn1, uname. Network interfaces are named eth-x4..eth-x7 and usb-x1
-    (not eth0/eth1).
+    top -bn1, uname. Interface names vary by device: this hardware generation uses
+    eth0, eth1 and usb0. Run `ip -br link` to see the real names rather than assuming.
 
-    sudo: You MAY use sudo in commands (e.g. `sudo ip link delete ...`). If
-    passwordless sudo is not yet enabled on the device, the tool will return a
-    `sudo_error` flag along with `sudo_guidance` containing step-by-step
-    instructions for the user to enable it. Relay those instructions to the user
-    verbatim. Do NOT refuse to attempt sudo commands — always try them and handle
-    the response.
+    sudo: You MAY use sudo in a command (e.g. `sudo docker ps`). The tool feeds the
+    device password to sudo for you, so passwordless sudo need not be set up. If the
+    login still cannot use sudo, the result carries `sudo_error` and `sudo_guidance`
+    saying so. Always try the sudo command rather than refusing.
 
     Args:
         command: Shell command to execute on the device. Runs in /bin/sh.
@@ -1214,10 +1266,6 @@ async def ssh_exec(command: str, timeout: int = 30, device: DeviceName = None) -
     Returns:
         Dict with stdout, stderr, and exit_status. Non-zero exit_status means the
         command failed — check stderr for details.
-
-    If a command fails because sudo requires a password, the response will include
-    `sudo_error: true` and `sudo_guidance` with instructions for the user to
-    enable passwordless sudo on the device. Present these instructions to the user.
     """
     dev = _device(device)
     result = await _ssh_run(dev, command, timeout)
@@ -1236,20 +1284,28 @@ async def ssh_exec(command: str, timeout: int = 30, device: DeviceName = None) -
 # SESSION — connecting devices and making their API clients
 # ===========================================================================
 
-# Weidmueller's IAM reads machine clients from this directory on u-OS 2.12 and
-# later. The file format follows Weidmueller's public deploy script,
-# u-os-hub-client-rs/examples/scripts/build_and_deploy_hub_examples_on_device.sh.
-# The documented REST route, POST /u-os-iam/api/v1/auth/clients, cannot make the
-# first client: it needs a token with u-os-iam.write, and the only documented way
-# to get a token is an existing client.
+# create_api_client follows Weidmueller's own scripts, because the documented
+# REST route, POST /u-os-iam/api/v1/auth/clients, cannot make the first client: it
+# needs a token with u-os-iam.write, and the only documented way to get a token is
+# an existing client.
+#
+# - u-OS 2.12 and later read machine clients from an IAM drop-in folder, as in the
+#   public u-os-hub-client-rs/examples/scripts/build_and_deploy_hub_examples_on_device.sh.
+# - Earlier releases run Ory Hydra, and /usr/sbin/hydra-client-creator.sh on the
+#   device makes clients through its admin socket.
+#
+# Both keep the secret on the device with systemd-creds, so every session on one PC
+# shares one client instead of rotating each other's secret.
 _IAM_CLIENT_DIR = "/var/lib/u-os-iam/oauth-clients"
 _IAM_HASH_SCRIPT = "/usr/sbin/generate-pbkdf2-sha256-hash.sh"
-_IAM_TOO_OLD = 3  # exit status of the client script on a device without the hash script
+_HYDRA_ADMIN = "/run/hydra/admin.sock"
+_CREDSTORE = "/etc/credstore.encrypted"
+_NO_CLIENT_ROUTE = 3  # exit status of the client script on a device with neither route
 _CLIENT_READY_SECONDS = 20
 
 
 def _api_client_id() -> str:
-    """Name the client after this PC, so two PCs sharing a device keep separate secrets.
+    """Name the client after this PC, so two PCs sharing a device keep separate clients.
 
     u-OS accepts machine client names matching ^[a-z]([a-z0-9_]{0,61}[a-z0-9])?$.
     """
@@ -1257,14 +1313,15 @@ def _api_client_id() -> str:
     return f"uos_mcp_{host}"[:63].rstrip("_")
 
 
-def _api_client_script(client_id: str) -> str:
-    """Shell, run as root, that writes an IAM drop-in client and prints its new secret.
+def _api_client_script(name: str, reuse: bool) -> str:
+    """Shell, run as root, that prints SOURCE=, CLIENT_ID= and CLIENT_SECRET= for this PC's client.
 
-    The secret is made on the device and leaves it only on stdout, so it never
-    appears on a command line. The IAM keeps only its PBKDF2 hash.
+    With reuse, a stored client that still exists is printed unchanged. Otherwise
+    any client of this name is replaced. The secret is made on the device, so it
+    never appears on a command line.
     """
-    client = {
-        "id": client_id,
+    drop_in = {
+        "id": name,
         "redirectUrl": [],
         "postLogoutRedirectURL": [],
         "applicationType": "web",
@@ -1279,26 +1336,72 @@ def _api_client_script(client_id: str) -> str:
         "grantAllScopes": False,
         "addType": "ClientAutoGenerated",
     }
+    # As the web UI makes them on a 2.8.0 device.
+    hydra_client = {
+        "client_name": name,
+        "owner": "User",
+        "grant_types": ["client_credentials"],
+        "scope": _OAUTH_SCOPES,
+        "token_endpoint_auth_method": "client_secret_basic",
+    }
     q = shlex.quote
+    hydra = f"curl -s --unix-socket {q(_HYDRA_ADMIN)}"
     return "\n".join([
         "set -eu",
-        f"[ -x {q(_IAM_HASH_SCRIPT)} ] || exit {_IAM_TOO_OLD}",
-        "secret=$(openssl rand -hex 32)",
-        f'hash=$(printf "%s" "$secret" | {q(_IAM_HASH_SCRIPT)})',
-        f"mkdir -p {q(_IAM_CLIENT_DIR)}",
-        f"chmod 755 {q(_IAM_CLIENT_DIR)}",
-        f"tmp=$(mktemp {q(f'{_IAM_CLIENT_DIR}/.{client_id}.XXXXXX')})",
-        "trap 'rm -f -- \"$tmp\"' EXIT",
-        f"jq -n --argjson client {q(json.dumps(client))} --arg secret \"$hash\" "
+        f"name={q(name)} creds={q(f'{_CREDSTORE}/{name}.creds')} reuse={int(reuse)}",
+        "exec 9>/run/uos-mcp-client.lock",
+        # Parallel sessions on one PC must not each make a client.
+        "if command -v flock >/dev/null; then flock 9; fi",
+        'print_stored() { echo SOURCE=reused; systemd-creds decrypt -H "$creds" --name="$name"; }',
+        'stored_id() { systemd-creds decrypt -H "$creds" --name="$name" 2>/dev/null'
+        ' | sed -n "s/^CLIENT_ID=//p"; }',
+        "store() {",
+        f"  mkdir -p {q(_CREDSTORE)}",
+        '  printf "CLIENT_ID=%s\\nCLIENT_SECRET=%s\\n" "$1" "$2"'
+        ' | systemd-creds encrypt -H - "$creds" --name="$name" >/dev/null',
+        '  printf "SOURCE=created\\nCLIENT_ID=%s\\nCLIENT_SECRET=%s\\n" "$1" "$2"',
+        "}",
+        f"if [ -x {q(_IAM_HASH_SCRIPT)} ]; then",
+        f'  file={q(f"{_IAM_CLIENT_DIR}/{name}.json")}',
+        '  if [ "$reuse" = 1 ] && [ -f "$file" ] && [ -f "$creds" ]; then',
+        "    print_stored; exit 0",
+        "  fi",
+        "  secret=$(openssl rand -hex 32)",
+        f'  hash=$(printf "%s" "$secret" | {q(_IAM_HASH_SCRIPT)})',
+        f"  mkdir -p {q(_IAM_CLIENT_DIR)}",
+        f"  chmod 755 {q(_IAM_CLIENT_DIR)}",
+        f"  tmp=$(mktemp {q(f'{_IAM_CLIENT_DIR}/.{name}.XXXXXX')})",
+        "  trap 'rm -f -- \"$tmp\"' EXIT",
+        f"  jq -n --argjson client {q(json.dumps(drop_in))} --arg secret \"$hash\" "
         "'$client + {secret: $secret}' > \"$tmp\"",
-        'chmod 644 "$tmp"',
-        f'mv -f -- "$tmp" {q(f"{_IAM_CLIENT_DIR}/{client_id}.json")}',
-        'printf "%s\\n" "$secret"',
+        '  chmod 644 "$tmp"',
+        '  mv -f -- "$tmp" "$file"',
+        '  store "$name" "$secret"',
+        f"elif [ -S {q(_HYDRA_ADMIN)} ]; then",
+        "  old=$(stored_id)",
+        '  if [ "$reuse" = 1 ] && [ -n "$old" ] && [ "$('
+        f'{hydra} -o /dev/null -w "%{{http_code}}" "http://hydra/admin/clients/$old")" = 200 ];'
+        " then print_stored; exit 0; fi",
+        # Filtered again in jq: deleting an unfiltered list would delete the
+        # device's own system clients.
+        f'  for id in $({hydra} "http://hydra/admin/clients?client_name=$name&page_size=500"'
+        " | jq -r --arg n \"$name\" '.[] | select(.client_name == $n) | .client_id'); do",
+        f'    {hydra} -X DELETE "http://hydra/admin/clients/$id" >/dev/null',
+        "  done",
+        f"  made=$({hydra} -H 'Content-Type: application/json' "
+        f"--data {q(json.dumps(hydra_client))} http://hydra/admin/clients)",
+        "  id=$(printf '%s' \"$made\" | jq -r '.client_id // empty')",
+        "  secret=$(printf '%s' \"$made\" | jq -r '.client_secret // empty')",
+        '  if [ -z "$id" ] || [ -z "$secret" ]; then echo "Hydra refused: $made" >&2; exit 1; fi',
+        '  store "$id" "$secret"',
+        "else",
+        f"  exit {_NO_CLIENT_ROUTE}",
+        "fi",
     ])
 
 
-async def _await_client(dev: Device) -> bool:
-    """Wait for the IAM to accept a new client. It reads its directory a moment later."""
+async def _await_client(dev: Device, seconds: float) -> bool:
+    """Wait for the device to accept a client. A 2.12 IAM reads its folder a moment later."""
 
     async def poll() -> None:
         async with _client() as client:
@@ -1309,10 +1412,34 @@ async def _await_client(dev: Device) -> bool:
                 await asyncio.sleep(1)
 
     try:
-        await asyncio.wait_for(poll(), _CLIENT_READY_SECONDS)
+        await asyncio.wait_for(poll(), seconds)
     except asyncio.TimeoutError:
         return False
     return True
+
+
+async def _verify_connection(dev: Device) -> dict[str, bool]:
+    """Contact the device to check the login actually works. Raises with a clear cause.
+
+    Checks the API client with a token if one was given, otherwise the password or
+    key over SSH. The result says which logins were proven, so connect_device never
+    reports a login that was never tried against the device.
+    """
+    checked: dict[str, bool] = {}
+    if dev.has_api:
+        async with _client() as client:
+            await _get_token(client, dev)  # raises ToolError on a bad client or unreachable device
+        checked["api_client"] = True
+    if dev.has_login:
+        probe = await _ssh_run(dev, "true", 15)
+        if "error" in probe:
+            if dev.has_api:
+                # The REST client already proved the device; SSH is a bonus here.
+                checked["ssh"] = False
+                return checked
+            raise ToolError(f"Could not log in to '{dev.name}': {probe['error']}")
+        checked["ssh"] = True
+    return checked
 
 
 @mcp.tool()
@@ -1330,9 +1457,10 @@ async def connect_device(
 ) -> Any:
     """Connect a u-OS device for this session, with the login the user gave you.
 
-    Call it once per device, before any other device tool. It does not contact the
-    device. The login stays in this server's memory until the server stops. It is
-    never written to disk and no tool returns it.
+    Call it once per device, before any other device tool. It contacts the device to
+    check the login works, so an address, a password or a client that is wrong fails
+    here rather than later. The login stays in this server's memory until the server
+    stops. It is never written to disk and no tool returns it.
 
     Args:
         url: The device's IP address, host name or URL.
@@ -1343,9 +1471,14 @@ async def connect_device(
         client_secret: That client's secret.
         ssh_key_path: A private key file on this PC for ssh_exec, instead of the password.
 
+    The result reports which logins were proven: `ssh` for the password or key,
+    `api_client` for the OAuth2 client. A wrong password or an unreachable address
+    raises an error naming the device.
+
     Connecting with a name or url already in use replaces that device and drops its
     cached token and firmware details. Do it whenever the user swaps the device at
-    an address.
+    an address. One MCP server is shared by every chat in the same client, so a name
+    another chat is using can be reused here: give a device its own name to avoid that.
     """
     address = _device_url(url)
     name = (device or "").strip() or str(urlparse(address).hostname)
@@ -1365,13 +1498,16 @@ async def connect_device(
         msg = "Pass the device password, or an API client (client_id and client_secret)."
         raise ToolError(msg)
 
+    checked = await _verify_connection(new)
+
     replaced = [n for n, d in DEVICES.items() if n == name or d.url == address]
     for old in replaced:
         del DEVICES[old]
     DEVICES[name] = new
 
     result: dict[str, Any] = {
-        "device": name, "url": address, "api_client": new.has_api, "login": new.has_login,
+        "device": name, "url": address, "api_client": checked.get("api_client", False),
+        "ssh": checked.get("ssh", False),
     }
     if replaced:
         result["replaced"] = replaced
@@ -1385,15 +1521,15 @@ async def create_api_client(device: DeviceName = None) -> Any:
     """Make an OAuth2 client for the REST tools from the device login, and use it.
 
     Call it after connect_device when the user gave a username and password but no
-    client_id. It logs in over SSH and writes the client with sudo, so it needs SSH
-    enabled on the device (u-OS Administration > Security), a user with admin rights
-    and u-OS 2.12 or later. Without those, the user creates a client in the u-OS web
-    UI (Settings > OAuth2, grant type client_credentials, the u-os-adm.* and hub.*
-    scopes) and you pass it to connect_device.
+    client_id. It logs in over SSH and runs sudo, so it needs SSH enabled on the
+    device (u-OS Administration > Security) and a user with admin rights. Without
+    those, the user creates a client in the u-OS web UI (Settings > OAuth2, grant
+    type client_credentials, the u-os-adm.* and hub.* scopes) and you pass it to
+    connect_device.
 
-    The client is named after this PC. Calling this again gives that client a new
-    secret, so clients do not pile up on the device. The secret stays in this server
-    and is not returned.
+    The client is named after this PC and kept on the device, so later sessions and
+    parallel agents on this PC reuse it rather than piling up clients. Its secret
+    stays in this server and is not returned.
     """
     dev = _device(device)
     if not dev.has_login:
@@ -1403,58 +1539,75 @@ async def create_api_client(device: DeviceName = None) -> Any:
         )
         raise ToolError(msg)
 
-    client_id = _api_client_id()
-    result = await _ssh_run(
-        dev,
-        f"sudo -S -p '' sh -c {shlex.quote(_api_client_script(client_id))}",
-        60,
-        stdin=f"{dev.password}\n" if dev.password else None,
-    )
+    name = _api_client_id()
     web_ui = (
         "Otherwise ask the user to create a client in the u-OS web UI and pass it to "
         "connect_device."
     )
-    if "error" in result:
-        msg = (
-            f"{result['error']} create_api_client needs SSH enabled on the device "
-            f"(u-OS Administration > Security). {web_ui}"
-        )
-        raise ToolError(msg)
-    if result["exit_status"] == _IAM_TOO_OLD:
-        msg = f"Device '{dev.name}' needs u-OS 2.12 or later for create_api_client. {web_ui}"
-        raise ToolError(msg)
-    lines = result["stdout"].splitlines()
-    secret = lines[-1].strip() if lines else ""
-    if result["exit_status"] != 0 or not re.fullmatch(r"[0-9a-f]{64}", secret):
-        # stderr only: stdout may hold the secret.
-        detail = result["stderr"] or f"exit status {result['exit_status']}"
-        msg = (
-            f"Creating the client on '{dev.name}' failed: {detail}. The user needs "
-            f"admin rights on the device. {web_ui}"
-        )
-        raise ToolError(msg)
 
-    dev.client_id, dev.client_secret = client_id, secret
+    async def obtain(reuse: bool) -> dict[str, str]:
+        result = await _ssh_run(
+            dev,
+            f"sudo -S -p '' sh -c {shlex.quote(_api_client_script(name, reuse))}",
+            60,
+            stdin=f"{dev.password}\n" if dev.password else None,
+        )
+        if "error" in result:
+            msg = (
+                f"{result['error']} create_api_client needs SSH enabled on the device "
+                f"(u-OS Administration > Security). {web_ui}"
+            )
+            raise ToolError(msg)
+        if result["exit_status"] == _NO_CLIENT_ROUTE:
+            msg = f"Device '{dev.name}' has no known way to add a client from the shell. {web_ui}"
+            raise ToolError(msg)
+        fields = dict(
+            line.split("=", 1) for line in result["stdout"].splitlines() if "=" in line
+        )
+        if result["exit_status"] != 0 or not fields.get("CLIENT_SECRET"):
+            # stderr only: stdout may hold the secret.
+            detail = result["stderr"] or f"exit status {result['exit_status']}"
+            msg = (
+                f"Creating the client on '{dev.name}' failed: {detail}. The user needs "
+                f"admin rights on the device. {web_ui}"
+            )
+            raise ToolError(msg)
+        return fields
+
+    fields = await obtain(reuse=True)
+    dev.client_id, dev.client_secret = fields["CLIENT_ID"], fields["CLIENT_SECRET"]
     dev.token["access_token"] = None
-    if not await _await_client(dev):
+    accepted = await _await_client(dev, _CLIENT_READY_SECONDS)
+    if not accepted and fields.get("SOURCE") == "reused":
+        # The stored client was removed from the device, for example in the web UI.
+        fields = await obtain(reuse=False)
+        dev.client_id, dev.client_secret = fields["CLIENT_ID"], fields["CLIENT_SECRET"]
+        accepted = await _await_client(dev, _CLIENT_READY_SECONDS)
+    if not accepted:
         msg = (
-            f"Client '{client_id}' was written to '{dev.name}', but the device has not "
-            f"accepted it after {_CLIENT_READY_SECONDS} s. Try a REST tool again in a minute."
+            f"Client '{name}' was added to '{dev.name}', but the device has not accepted "
+            f"it after {_CLIENT_READY_SECONDS} s. Try a REST tool again in a minute."
         )
         raise ToolError(msg)
-    return {"device": dev.name, "client_id": client_id, "api_client": True}
+    return {
+        "device": dev.name,
+        "client": name,
+        "client_id": dev.client_id,
+        "api_client": True,
+        "reused": fields.get("SOURCE") == "reused",
+    }
 
 
 @mcp.tool()
 async def list_devices() -> Any:
     """List the devices connected this session. Pass a name as `device` to the other tools.
 
-    api_client tells whether the REST tools work for that device, login whether
+    api_client tells whether the REST tools work for that device, ssh whether
     ssh_exec and create_api_client do. Credentials are never returned.
     """
     return {
         "devices": [
-            {"name": d.name, "url": d.url, "api_client": d.has_api, "login": d.has_login}
+            {"name": d.name, "url": d.url, "api_client": d.has_api, "ssh": d.has_login}
             for d in DEVICES.values()
         ],
     }
@@ -1711,8 +1864,9 @@ async def support_search(
 
     Args:
         query: Search text. An exact file name finds that one file.
-        types: Result types, default ["Download"]. Others are "Documentation" and
-            "Faq". An empty list searches everything, including eShop products.
+        types: Result types, default ["Download"]. The others are "OnlineDocumentation",
+            "FAQ", "VideoTutorial", "ExternalLink" and "Product". An empty list searches
+            everything. An unknown type is rejected by the Support Center with HTTP 400.
         title_only: Search titles only. Use it for "u-OS Firmware Version 2.10.0",
             which otherwise also matches release notes and other versions.
         exact: Keep only results whose title or file name equals the query.
@@ -1723,6 +1877,17 @@ async def support_search(
     urls change when Weidmueller replaces a file, so look them up rather than reuse
     old ones.
     """
+    valid_types = {
+        "Download", "OnlineDocumentation", "FAQ", "VideoTutorial", "ExternalLink", "Product",
+    }
+    wanted = ["Download"] if types is None else types
+    unknown = [t for t in wanted if t not in valid_types]
+    if unknown:
+        msg = (
+            f"Unknown result type(s) {', '.join(unknown)}. Use any of: "
+            f"{', '.join(sorted(valid_types))}, or [] for everything."
+        )
+        raise ToolError(msg)
     body: dict[str, Any] = {
         "query": query,
         # exact filters what comes back, so ask for a full page.
@@ -1735,7 +1900,6 @@ async def support_search(
         },
         "sortingConfig": {"order": "Desc", "sortKey": "LastModificationDate"},
     }
-    wanted = ["Download"] if types is None else types
     if wanted:
         body["filterConfig"] = {"searchResultTypes": wanted}
 

@@ -105,7 +105,7 @@ An MCP server for Weidmüller u-OS controllers. It gives an AI assistant five ca
 ### Prerequisites
 
 * A u-OS device reachable over HTTPS from the PC that runs the server, and its login (user and password).
-* For the REST tools, an OAuth2 client on the device. The agent can make one from the login with `create_api_client`, which needs SSH enabled on the device and u-OS 2.12 or later. Otherwise create one in the u-OS web UI: go to Settings, then OAuth2, and create a client with the `client_credentials` grant type. Grant all `u-os-adm.*` and `hub.*` scopes.
+* For the REST tools, an OAuth2 client on the device. The agent can make one from the login with `create_api_client`, which needs SSH enabled on the device. Otherwise create one in the u-OS web UI: go to Settings, then OAuth2, and create a client with the `client_credentials` grant type. Grant all `u-os-adm.*` and `hub.*` scopes.
 * For `ssh_exec`: SSH enabled on the device (u-OS Administration, Security, SSH toggle).
 * Windows, for the standalone bundle. To run from source on any OS, [uv](https://docs.astral.sh/uv/getting-started/installation/).
 
@@ -184,22 +184,30 @@ The agent calls `connect_device` with the address and login, then `create_api_cl
 
 | Tool | Description |
 |------|-------------|
-| `connect_device` | Connect a device for this session: its address, the u-OS login, and an OAuth2 client if you already have one |
+| `connect_device` | Connect a device for this session: its address, the u-OS login, and an OAuth2 client if you already have one. It checks the login against the device |
 | `create_api_client` | Make an OAuth2 client for the REST tools from the device login, over SSH |
 | `list_devices` | The connected devices and which logins each has. It never returns credentials |
 
-- The server reads no device settings from the MCP config and writes none to disk. Logins stay in its memory until the MCP client stops it, so a new session connects again.
+- `connect_device` contacts the device to check the login, so a wrong password or an unreachable address fails there with a clear message, not three tool calls later. Its result reports `ssh` and `api_client` for the logins it proved.
+- The server reads no device settings from the MCP config and writes none to disk on the PC. Logins stay in its memory until the MCP client stops it, so a new session connects again.
 - No tool returns a password or secret. They do appear in the `connect_device` call itself, which your MCP client may log, so treat the chat history the way you treated the old config file.
 - Every device tool takes a `device` argument: the name given to `connect_device`, by default the device's address. With more than one device connected it is required, so a `system_reboot` or `factory_reset` never lands on a device by default.
 - To swap devices, connect again. Connecting at an address or under a name already in use replaces that device and drops its cached token and firmware details. If a device is swapped without telling the agent, the next REST call says the device at that address refused the client, and the agent connects again.
 - Calls to different devices can run in parallel. Each device keeps its own token, and nuance is filtered against that device's own model and firmware.
+- One server process is shared by every chat in the same MCP client. Two chats driving the same device can replace each other's connection; give each device its own name, or point them at different devices.
 
 #### Making the API client
 
-`create_api_client` saves you making the OAuth2 client in the web UI. It logs in over SSH with the device login, runs `sudo` with the same password, and writes a machine client to the IAM drop-in folder `/var/lib/u-os-iam/oauth-clients`, in the format Weidmüller's own [deploy script](https://github.com/weidmueller/u-os-hub-client-rs/blob/main/examples/scripts/build_and_deploy_hub_examples_on_device.sh) uses. The secret is generated on the device, and the IAM stores only its hash.
+`create_api_client` saves you making the OAuth2 client in the web UI. It logs in over SSH with the device login, runs `sudo` with the same password, and adds a machine client the way Weidmüller's own scripts do:
 
-- It needs SSH enabled on the device (u-OS Administration, Security), a user with admin rights, and u-OS 2.12 or later.
-- The client is named `uos_mcp_<this PC's name>` and gets the `u-os-adm.*` and `hub.variables.*` scopes the REST tools ask for. Running it again gives the same client a new secret, so clients don't pile up on the device, and two PCs sharing a device keep separate clients.
+| u-OS | How the client is added |
+|------|-------------------------|
+| 2.12 and later | A file in the IAM drop-in folder `/var/lib/u-os-iam/oauth-clients`, in the format of Weidmüller's public [deploy script](https://github.com/weidmueller/u-os-hub-client-rs/blob/main/examples/scripts/build_and_deploy_hub_examples_on_device.sh). The IAM stores only the secret's hash. |
+| Earlier releases (checked on 2.8.0) | A call to the Ory Hydra admin socket `/run/hydra/admin.sock`, as the device's own `/usr/sbin/hydra-client-creator.sh` does. The client appears in the web UI like one made there. |
+
+- It needs SSH enabled on the device (u-OS Administration, Security) and a user with admin rights.
+- The client is named `uos_mcp_<this PC's name>` and gets the `u-os-adm.*` and `hub.variables.*` scopes the REST tools ask for.
+- Its ID and secret are kept on the device in `/etc/credstore.encrypted/uos_mcp_<this PC's name>.creds`, encrypted with `systemd-creds` and the device's host key, as Weidmüller's scripts keep theirs. Later sessions and parallel agents on the same PC reuse that client, so clients don't pile up and no session rotates another's secret. Two PCs sharing a device get separate clients. If the stored client stops working, for example after you delete it in the web UI, the next call makes a new one.
 - The secret stays in the server and is not returned. To use a client in another tool as well, create it in the web UI.
 
 Without SSH, create the client in the web UI as described under [Prerequisites](#prerequisites) and give the agent its ID and secret along with the address.
@@ -307,19 +315,13 @@ Models reach for a native install anyway, because that is what a Linux box usual
 
 #### sudo
 
-The `admin` user does not have passwordless sudo by default. If a command needs root, the tool returns structured guidance with instructions to enable it. AI models should always try sudo commands rather than refusing. The tool handles the error.
-
-To enable passwordless sudo (run once on the device):
-
-```bash
-sudo sh -c 'echo "admin ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/admin-nopasswd && chmod 440 /etc/sudoers.d/admin-nopasswd'
-```
+`ssh_exec` runs `sudo` for you: it feeds the device password to `sudo -S` on stdin, so a command like `sudo docker ps` works without any passwordless-sudo setup. If the login genuinely cannot use sudo, the result carries `sudo_error` saying the user lacks admin rights. Always try the sudo command rather than refusing.
 
 #### Device specifics
 
 - DALOS (Yocto-based Linux, as `/etc/os-release` reports it), not Debian/Ubuntu. No apt.
-- Network interfaces: `eth-x4` through `eth-x7`, `usb-x1`. Not `eth0`.
-- Kernel: 6.6 PREEMPT_RT, aarch64.
+- Interface names vary by device. The UC20-WL2000-AC on u-OS 2.8.0 uses `eth0`, `eth1` and `usb0`. Run `ip -br link` for the real names rather than assuming.
+- Kernel: 6.6 PREEMPT_RT. CPU architecture varies (armv7l on the UC20-WL2000-AC); `get_system_info` reports it, and it decides which `.swu` an add-on needs.
 
 ### Documentation and nuance
 
