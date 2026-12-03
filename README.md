@@ -373,6 +373,7 @@ To patch without touching the bundle, point `UOS_NUANCE_FILE` at a JSON file. En
 - [x] Nuance attached to the tool results it applies to
 - [x] Support Center search and downloads, with release-note PDFs as text
 - [ ] URL-mode elicitation for passwords, so they never pass through the model
+- [ ] Firewall tools (`get_firewall_config`, `get_firewall_active_config`): the Administration API exposes them read-only, and the server ships none yet
 - [ ] Cache the App Hub catalogue between calls
 - [ ] Read an app's manifest from its `.swu` without downloading it
 - [ ] Background downloads, for clients that time out on large firmware files
